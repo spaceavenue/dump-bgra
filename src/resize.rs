@@ -18,51 +18,6 @@ impl Mode {
     }
 }
 
-fn get_scaled_dimensions(
-    in_dims: (usize, usize),
-    out_dims: (usize, usize),
-    mode: &Mode,
-) -> (usize, usize) {
-    let w_ratio = out_dims.0 as f64 / in_dims.0 as f64;
-    let h_ratio = out_dims.1 as f64 / in_dims.1 as f64;
-
-    let scale = match mode {
-        Mode::Fill => w_ratio.max(h_ratio),
-        Mode::Fit => w_ratio.min(h_ratio),
-    };
-
-    let scaled_w = (in_dims.0 as f64 * scale).round() as usize;
-    let scaled_h = (in_dims.1 as f64 * scale).round() as usize;
-
-    // if .round() is off by a pixel, usize can underflow elsewhere. so we're clamping here
-    match mode {
-        Mode::Fill => (scaled_w.max(out_dims.0), scaled_h.max(out_dims.1)),
-        Mode::Fit => (scaled_w.min(out_dims.0), scaled_h.min(out_dims.1)),
-    }
-}
-
-// returns a resized view for an image buffer based on the given scaled dimensions.
-fn get_resized_view(
-    in_image: Vec<u8>,
-    in_dims: (usize, usize),
-    scaled_dims: (usize, usize),
-) -> anyhow::Result<Vec<u8>> {
-    let mut resizer = Resizer::new();
-    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
-
-    let in_view = Image::from_vec_u8(
-        in_dims.0 as u32,
-        in_dims.1 as u32,
-        in_image,
-        PixelType::U8x4,
-    )?;
-
-    let mut out_view = Image::new(scaled_dims.0 as u32, scaled_dims.1 as u32, PixelType::U8x4);
-
-    resizer.resize(&in_view, &mut out_view, Some(&options))?;
-    Ok(out_view.into_vec())
-}
-
 fn copy_and_swap_channels(rgba_buf: &[u8], bgra_buf: &mut [u8]) {
     // copies and swaps red and blue channels
     bgra_buf
@@ -78,34 +33,59 @@ fn copy_and_swap_channels(rgba_buf: &[u8], bgra_buf: &mut [u8]) {
         });
 }
 
-pub fn resize_image(
+fn scale_dims(
+    in_dims: (usize, usize),
+    out_dims: (usize, usize),
+    pick: fn(f64, f64) -> f64,
+    clamp: fn(usize, usize) -> usize,
+) -> (usize, usize) {
+    let w_ratio = out_dims.0 as f64 / in_dims.0 as f64;
+    let h_ratio = out_dims.1 as f64 / in_dims.1 as f64;
+    let scale = pick(w_ratio, h_ratio);
+    (
+        clamp((in_dims.0 as f64 * scale).round() as usize, out_dims.0),
+        clamp((in_dims.1 as f64 * scale).round() as usize, out_dims.1),
+    )
+}
+
+fn resize_image(
     in_image: Vec<u8>,
     img_dims: (usize, usize),
-    out_dims: (usize, usize),
-    mode: &Mode,
-) -> anyhow::Result<(Vec<u8>, (usize, usize))> {
-    let scaled_dims = get_scaled_dimensions(img_dims, out_dims, mode);
+    scaled_dims: (usize, usize),
+) -> anyhow::Result<Vec<u8>> {
     // already at the target size
     if scaled_dims == img_dims {
-        return Ok((in_image, scaled_dims));
+        return Ok(in_image);
     }
-    match mode {
-        Mode::Fill | Mode::Fit => Ok((
-            get_resized_view(in_image, img_dims, scaled_dims)?,
-            scaled_dims,
-        )),
-    }
+
+    let mut resizer = Resizer::new();
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+
+    let in_view = Image::from_vec_u8(
+        img_dims.0 as u32,
+        img_dims.1 as u32,
+        in_image,
+        PixelType::U8x4,
+    )?;
+
+    let mut out_view = Image::new(scaled_dims.0 as u32, scaled_dims.1 as u32, PixelType::U8x4);
+
+    resizer.resize(&in_view, &mut out_view, Some(&options))?;
+
+    Ok(out_view.into_vec())
 }
 
 pub fn resize_fit(
-    in_buf: &[u8],
+    in_image: Vec<u8>,
     out_buf: &mut [u8],
-    in_dims: (usize, usize),
+    img_dims: (usize, usize),
     out_dims: (usize, usize),
-) {
+) -> anyhow::Result<()> {
     // in this function,
     // in_buf -> scaled image buffer from FIR
     // out_buf -> mmap buffer
+    let in_dims = scale_dims(img_dims, out_dims, f64::max, usize::min);
+    let in_buf = resize_image(in_image, img_dims, in_dims)?;
 
     // a black pixel and a helper to assign black pixels
     const BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -154,14 +134,17 @@ pub fn resize_fit(
             copy_and_swap_channels(src_row, mid);
             set_to_black(right);
         });
+    Ok(())
 }
 
 pub fn resize_fill(
-    in_buf: &[u8],
+    in_image: Vec<u8>,
     out_buf: &mut [u8],
-    in_dims: (usize, usize),
+    img_dims: (usize, usize),
     out_dims: (usize, usize),
-) {
+) -> anyhow::Result<()> {
+    let in_dims = scale_dims(img_dims, out_dims, f64::max, usize::max);
+    let in_buf = resize_image(in_image, img_dims, in_dims)?;
     // get center cropping offsets, will be used later to copy only the pixels that "align" with the
     // output buffer in the center
     let x_offset = (in_dims.0 - out_dims.0) / 2;
@@ -179,4 +162,5 @@ pub fn resize_fill(
 
             copy_and_swap_channels(src_row, map_row);
         });
+    Ok(())
 }
