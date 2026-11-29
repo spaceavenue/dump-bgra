@@ -16,29 +16,23 @@ pub enum Mode {
     Fill,
 }
 
-impl Mode {
-    pub fn parse(mode: &str) -> Option<Self> {
-        match mode {
-            "fit" => Some(Self::Fit),
-            "fill" => Some(Self::Fill),
-            _ => None,
-        }
-    }
-}
-
 fn main() -> Result<()> {
     let args = env::args().collect::<Vec<String>>();
     let [_, dims, mode, in_path, out_path] = args.as_slice() else {
-        bail!("usage: WxH <fill|fit> <input>");
+        bail!("usage: WxH <fill|fit> <input> <output>");
     };
     let (w, h) = dims.split_once('x').context("expected format WxH")?;
     let out_dims = (
         w.parse::<NonZeroUsize>()?.get(),
         h.parse::<NonZeroUsize>()?.get(),
     );
-    let mode = Mode::parse(mode).context("expected mode fill | fit")?;
+    let mode = match mode.as_str() {
+        "fit" => Mode::Fit,
+        "fill" => Mode::Fill,
+        _ => bail!("expected mode fill | fit"),
+    };
 
-    let in_mmap = Mmap::map_if_safe(&File::open(in_path)?)?;
+    let in_mmap = unsafe { Mmap::map(&File::open(in_path)?)? };
     in_mmap.advise(Advice::Sequential)?;
     let image = ImageReader::new(Cursor::new(&in_mmap))
         .with_guessed_format()?
@@ -63,6 +57,7 @@ fn main() -> Result<()> {
 
     // get output mmap and fill it
     let out_file = OpenOptions::new()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(true)
@@ -139,7 +134,7 @@ fn resize_fit(
     img_dims: (usize, usize),
     out_dims: (usize, usize),
 ) -> anyhow::Result<()> {
-    let in_dims = scale_dims(img_dims, out_dims, f64::max, usize::min);
+    let in_dims = scale_dims(img_dims, out_dims, f64::min, usize::min);
     let in_buf = resize_image(in_image, img_dims, in_dims)?;
 
     // a black pixel and a helper to assign black pixels
